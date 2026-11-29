@@ -43,12 +43,43 @@ const sid = (g("session_id") || "").trim();
 if (sid && /^[0-9a-fA-F-]{1,64}$/.test(sid)) {
   const file = join(stateDir, sid + ".json");
   try {
+    writeUsage(file);
+  } catch { /* never break the status line */ }
+  try {
     appendHistory(file);
   } catch { /* never break the status line */ }
   try {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(file, raw, { encoding: "utf8", mode: 0o600 });
   } catch { /* never break the status line */ }
+}
+
+// Latest account-wide 5h/7d reading for running agents' handoff checks: ~/.agents/.usage/claude.json.
+// Idle sessions keep re-rendering their last (stale) rate_limits, so a session may overwrite
+// another session's reading only when its own reading moved since its previous payload.
+function writeUsage(prevFile) {
+  const win = (k) => {
+    const pct = g("rate_limits", k, "used_percentage");
+    if (!Number.isFinite(pct)) return null;
+    const reset = g("rate_limits", k, "resets_at");
+    return { used_pct: pct, resets_at: Number.isFinite(reset) ? new Date(reset * 1000).toISOString() : null };
+  };
+  const five_hour = win("five_hour");
+  const seven_day = win("seven_day");
+  if (!five_hour && !seven_day) return;
+  const dir = join(homedir(), ".agents", ".usage");
+  const out = join(dir, "claude.json");
+  const sig = (o) => JSON.stringify([o?.rate_limits?.five_hour?.used_percentage, o?.rate_limits?.seven_day?.used_percentage]);
+  let prev = null;
+  let current = null;
+  try { prev = JSON.parse(readFileSync(prevFile, "utf8")); } catch { /* first render of this session */ }
+  try { current = JSON.parse(readFileSync(out, "utf8")); } catch { /* no reading yet */ }
+  if (prev && sig(prev) === sig(d) && current && current.session_id !== sid) return;
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${out}.${randomUUID()}.tmp`;
+  const reading = { provider: "claude", five_hour, seven_day, sampled_at: new Date().toISOString(), session_id: sid, source: "statusline" };
+  writeFileSync(tmp, JSON.stringify(reading) + "\n", { encoding: "utf8", mode: 0o600 });
+  try { renameSync(tmp, out); } catch { rmSync(tmp, { force: true }); }
 }
 
 // Per-render series: one row to cost-history.jsonl when this session's cost or
