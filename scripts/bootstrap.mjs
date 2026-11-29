@@ -2,7 +2,7 @@
 // The daemon has NO baked-in defaults — this script materializes sensible ones
 // into .env so a vanilla clone boots. Existing .env is NEVER clobbered (secrets).
 // Stdlib only; no deps. Run: `pnpm bootstrap` (or `node scripts/bootstrap.mjs`).
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { homedir, platform } from 'node:os'
 import { join } from 'node:path'
@@ -118,10 +118,23 @@ if (!claudeBin) {
   console.warn('\nWARNING: could not detect claude binary. Edit CLAUDE_BIN in .env to an absolute path before `pnpm start`.')
 }
 
+// A SessionEnd `stats.mjs" record` hook already in ~/.claude/settings.json means cost
+// capture is wired — possibly by a config repo that owns that file. Leave it alone rather
+// than have the installer refuse and suggest --force (same match as stats.mjs install).
+function costCaptureWired() {
+  try {
+    const cfg = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'))
+    return (cfg.hooks?.SessionEnd || []).some((block) => (block.hooks || []).some((h) =>
+      h.type === 'command' && (h.command || '').trimEnd().endsWith('" record') && h.command.includes('stats.mjs')))
+  } catch { return false }
+}
+
 // Wire cost capture: SessionEnd hook + statusline into ~/.claude/settings.json
 // (idempotent; skips a statusline you already have). Best-effort — a vanilla clone may
 // lack the skill, or the global settings write may fail; never abort bootstrap over it.
-if (existsSync(usageSkill)) {
+if (costCaptureWired()) {
+  console.log('\nCost capture already wired (SessionEnd stats.mjs record hook in ~/.claude/settings.json) — leaving it in place.')
+} else if (existsSync(usageSkill)) {
   console.log('\nInstalling harness-usage-report (SessionEnd hook + statusline)…')
   const usage = spawnSync(process.execPath, [usageSkill, 'install', '--with-statusline'], { stdio: 'inherit' })
   if (usage.status !== 0) {
