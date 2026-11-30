@@ -11,8 +11,9 @@
 // context usage bar, cost / rate limits (5h/7d) / dir, worktree, git status.
 // Invoke explicitly: `node statusline.mjs` (Node is guaranteed on PATH; shebang
 // is not honoured on Windows).
-import { mkdirSync, writeFileSync, statSync, readFileSync, appendFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
-import { join, basename } from "node:path";
+import { existsSync, mkdirSync, writeFileSync, statSync, readFileSync, appendFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { join, basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -250,10 +251,16 @@ if (currentDir && isDir(currentDir)) {
 
 const dirDisplay = repoRoot || "";
 
-// --- Skill-scopes (added via --add-dir; only dirs under ~/.agents/skill-scopes) ---
-const scopesRoot = join(homedir(), ".agents", "skill-scopes");
+// --- Skill scopes added via --add-dir ---
+const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
+const homeCheckout = existsSync(join(checkout, "skill-scopes.json")) ? checkout : resolve(checkout, "..", "home");
+const scopesRoot = join(homeCheckout, "skill-scopes");
 const scopes = (g("workspace", "added_dirs") || [])
-  .filter((p) => typeof p === "string" && p.startsWith(scopesRoot))
+  .filter((p) => {
+    if (typeof p !== "string" || !isAbsolute(p)) return false;
+    const dir = relative(scopesRoot, p);
+    return dir && !isAbsolute(dir) && dir !== ".." && !dir.startsWith(`..${sep}`);
+  })
   .map((p) => basename(p))
   .filter(Boolean);
 
