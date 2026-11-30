@@ -6,7 +6,7 @@ Interactive HTML Claude Code usage report (cost, tokens, efficiency, usage patte
 
 - **Claude Code** (provides `~/.claude/projects/*/*.jsonl` transcripts + statusline JSON payload).
 - **Node ≥ 18** on PATH (ships with Claude Code, guaranteed; global `fetch` in `fetch-fonts.mjs` needs 18+).
-- This skill at `~/.agents/skills/harness-usage-report/` (or anywhere — paths resolve relative to the script, install location not hard-coded).
+- A local copy of this skill. The scripts resolve paths relative to their location.
 
 State root defaults to `~/.agents/.harness-usage-report/state`. Set `USAGE_REPORT_STATE` to relocate it — both `statusline.mjs` (capture) and `stats.mjs` (record/report/estimate) honor it, so they must see the same value or capture and reads split.
 
