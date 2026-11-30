@@ -1,7 +1,7 @@
 // Statusline cost-history rotation: lock-guarded rotate, and the cap holds when rotation fails.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, statSync, rmSync, existsSync, utimesSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, statSync, rmSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -19,6 +19,44 @@ const withState = (fn) => {
   const state = mkdtempSync(join(tmpdir(), 'statusline-'));
   try { fn(state, join(state, 'cost-history.jsonl')); } finally { rmSync(state, { recursive: true, force: true }); }
 };
+
+test('the Home copy refreshes stale readings while the standalone copy guards idle sessions', () => withState((state) => {
+  const homeScripts = join(state, 'registry', 'skills', 'harness-usage-report', 'scripts');
+  const homeScript = join(homeScripts, 'statusline.mjs');
+  const standaloneScripts = join(state, 'standalone', '.claude', 'skills', 'harness-usage-report', 'scripts');
+  const standaloneScript = join(standaloneScripts, 'statusline.mjs');
+  mkdirSync(homeScripts, { recursive: true });
+  mkdirSync(standaloneScripts, { recursive: true });
+  copyFileSync(script, homeScript);
+  copyFileSync(script, standaloneScript);
+  writeFileSync(join(state, 'skill-scopes.json'), '{}');
+
+  const usageDir = join(state, '.agents', '.usage');
+  mkdirSync(usageDir, { recursive: true });
+  const reading = join(usageDir, 'claude.json');
+  const previous = { session_id: 'other-session', sampled_at: '2000-01-01T00:00:00.000Z' };
+  writeFileSync(reading, JSON.stringify(previous));
+  const input = JSON.stringify({ session_id: sid, rate_limits: { five_hour: { used_percentage: 12 } } });
+  const costState = join(state, 'cost-state');
+  mkdirSync(costState);
+  writeFileSync(join(costState, `${sid}.json`), input);
+  const env = {
+    ...process.env,
+    [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: state,
+    USAGE_REPORT_STATE: state,
+  };
+
+  const standalone = spawnSync(process.execPath, [standaloneScript], { input, env, encoding: 'utf8' });
+  assert.equal(standalone.status, 0, standalone.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(reading, 'utf8')), previous);
+
+  const home = spawnSync(process.execPath, [homeScript], { input, env, encoding: 'utf8' });
+  assert.equal(home.status, 0, home.stderr);
+  const refreshed = JSON.parse(readFileSync(reading, 'utf8'));
+  assert.equal(refreshed.session_id, sid);
+  assert.equal(refreshed.five_hour.used_pct, 12);
+  assert.ok(Date.parse(refreshed.sampled_at) > Date.parse(previous.sampled_at));
+}));
 
 test('over-cap history rotates to .1 and releases the lock', () => withState((state, hist) => {
   writeFileSync(hist, Buffer.alloc(CAP + 1, 'x'));

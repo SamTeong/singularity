@@ -28,6 +28,8 @@ try { d = JSON.parse(raw); } catch { process.exit(0); }
 
 const stateRoot = process.env.USAGE_REPORT_STATE || join(homedir(), ".agents", ".harness-usage-report", "state");
 const stateDir = join(stateRoot, "cost-state");
+const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
+const inHomeCheckout = existsSync(join(checkout, "skill-scopes.json"));
 
 // --- Contract: persist the raw payload ---
 const g = (...path) => {
@@ -56,8 +58,6 @@ if (sid && /^[0-9a-fA-F-]{1,64}$/.test(sid)) {
 }
 
 // Latest account-wide 5h/7d reading for running agents' handoff checks: ~/.agents/.usage/claude.json.
-// Idle sessions keep re-rendering their last (stale) rate_limits, so a session may overwrite
-// another session's reading only when its own reading moved since its previous payload.
 function writeUsage(prevFile) {
   const win = (k) => {
     const pct = g("rate_limits", k, "used_percentage");
@@ -70,12 +70,19 @@ function writeUsage(prevFile) {
   if (!five_hour && !seven_day) return;
   const dir = join(homedir(), ".agents", ".usage");
   const out = join(dir, "claude.json");
-  const sig = (o) => JSON.stringify([o?.rate_limits?.five_hour?.used_percentage, o?.rate_limits?.seven_day?.used_percentage]);
-  let prev = null;
   let current = null;
-  try { prev = JSON.parse(readFileSync(prevFile, "utf8")); } catch { /* first render of this session */ }
   try { current = JSON.parse(readFileSync(out, "utf8")); } catch { /* no reading yet */ }
-  if (prev && sig(prev) === sig(d) && current && current.session_id !== sid) return;
+  if (inHomeCheckout) {
+    // Home's usage meter needs fresh timestamps. Limit the refresh to one write per five seconds.
+    const currentMs = Date.parse(current?.sampled_at ?? "");
+    if (Number.isFinite(currentMs) && Date.now() - currentMs < 5_000) return;
+  } else {
+    // An idle standalone session should not displace another session's reading with unchanged values.
+    const sig = (o) => JSON.stringify([o?.rate_limits?.five_hour?.used_percentage, o?.rate_limits?.seven_day?.used_percentage]);
+    let prev = null;
+    try { prev = JSON.parse(readFileSync(prevFile, "utf8")); } catch { /* first render of this session */ }
+    if (prev && sig(prev) === sig(d) && current && current.session_id !== sid) return;
+  }
   mkdirSync(dir, { recursive: true });
   const tmp = `${out}.${randomUUID()}.tmp`;
   const reading = { provider: "claude", five_hour, seven_day, sampled_at: new Date().toISOString(), session_id: sid, source: "statusline" };
@@ -252,8 +259,7 @@ if (currentDir && isDir(currentDir)) {
 const dirDisplay = repoRoot || "";
 
 // --- Skill scopes added via --add-dir ---
-const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
-const homeCheckout = existsSync(join(checkout, "skill-scopes.json")) ? checkout : resolve(checkout, "..", "home");
+const homeCheckout = inHomeCheckout ? checkout : resolve(checkout, "..", "home");
 const scopesRoot = join(homeCheckout, "skill-scopes");
 const scopes = (g("workspace", "added_dirs") || [])
   .filter((p) => {

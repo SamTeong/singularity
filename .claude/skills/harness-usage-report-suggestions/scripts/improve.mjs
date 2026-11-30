@@ -17,6 +17,7 @@ const SKILL_STATE_DIR = process.env.USAGE_REPORT_STATE || path.join(HOME, ".agen
 const SESSIONS_JSONL = path.join(SKILL_STATE_DIR, "sessions.jsonl");
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = path.dirname(SCRIPT_DIR);
+const inHomeCheckout = fs.existsSync(path.resolve(SKILL_DIR, "../../../skill-scopes.json"));
 
 // ---- fs helpers ----
 
@@ -33,7 +34,7 @@ function _sibling_skill(name, file) {
   const anchor = path.join(path.dirname(SKILL_DIR), name, "scripts", file);
   const cands = [
     anchor,
-    path.join(HOME, ".agents", "skills", name, "scripts", file),
+    ...(!inHomeCheckout ? [path.join(HOME, ".agents", "skills", name, "scripts", file)] : []),
     path.join(HOME, ".claude", "skills", name, "scripts", file),
   ];
   for (const cand of cands) {
