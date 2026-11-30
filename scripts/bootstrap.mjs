@@ -118,22 +118,40 @@ if (!claudeBin) {
   console.warn('\nWARNING: could not detect claude binary. Edit CLAUDE_BIN in .env to an absolute path before `pnpm start`.')
 }
 
-// A SessionEnd `stats.mjs" record` hook already in ~/.claude/settings.json means cost
-// capture is wired — possibly by a config repo that owns that file. Leave it alone rather
-// than have the installer refuse and suggest --force (same match as stats.mjs install).
-function costCaptureWired() {
+// Classify a SessionEnd command the way stats.mjs install does: "ours" invokes this repo's
+// stats.mjs with `record`, "foreign" is any other stats.mjs record hook, null otherwise.
+function recordHookKind(command) {
+  const cmd = (command || '').trimEnd()
+  if (!cmd.endsWith('" record')) return null
+  const forms = [usageSkill, toFwd(usageSkill)]
+  if (forms.some((f) => cmd.includes(f))) return 'ours'
+  if (cmd.includes('stats.mjs')) return 'foreign'
+  return null
+}
+
+// Cost capture is wired only when this repo's record hook is present, the script it calls
+// still exists, and a statusLine writes the cost state that hook reads. Anything else
+// leaves capture inert, so bootstrap must not claim success.
+function costCaptureState() {
   try {
     const cfg = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'))
-    return (cfg.hooks?.SessionEnd || []).some((block) => (block.hooks || []).some((h) =>
-      h.type === 'command' && (h.command || '').trimEnd().endsWith('" record') && h.command.includes('stats.mjs')))
-  } catch { return false }
+    const kinds = (cfg.hooks?.SessionEnd || []).flatMap((block) => (block.hooks || [])
+      .filter((h) => h.type === 'command').map((h) => recordHookKind(h.command)))
+    if (kinds.includes('ours') && existsSync(usageSkill) && cfg.statusLine?.command) return 'wired'
+    if (kinds.includes('foreign')) return 'foreign'
+    return 'unwired'
+  } catch { return 'unwired' }
 }
 
 // Wire cost capture: SessionEnd hook + statusline into ~/.claude/settings.json
 // (idempotent; skips a statusline you already have). Best-effort — a vanilla clone may
 // lack the skill, or the global settings write may fail; never abort bootstrap over it.
-if (costCaptureWired()) {
-  console.log('\nCost capture already wired (SessionEnd stats.mjs record hook in ~/.claude/settings.json) — leaving it in place.')
+const captureState = costCaptureState()
+if (captureState === 'wired') {
+  console.log('\nCost capture already wired (SessionEnd stats.mjs record hook + statusLine in ~/.claude/settings.json) — leaving it in place.')
+} else if (captureState === 'foreign') {
+  console.warn('\nWARNING: another stats.mjs owns the SessionEnd record hook — harness-usage-report capture not wired. '
+    + `Replace it by hand:\n  node "${usageSkill}" install --with-statusline --force`)
 } else if (existsSync(usageSkill)) {
   console.log('\nInstalling harness-usage-report (SessionEnd hook + statusline)…')
   const usage = spawnSync(process.execPath, [usageSkill, 'install', '--with-statusline'], { stdio: 'inherit' })

@@ -7,6 +7,7 @@
 // them); no provider CLI runs. Run: pnpm test
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -71,6 +72,18 @@ test('the fallback execFile path writes the prompt to stdin and closes it', asyn
   });
   await runOneShotPrompt('ollama', 'llama', 'long prompt', { spawn });
   assert.deepEqual(ended, ['long prompt']);
+});
+
+test('the fallback execFile path survives a child that closes stdin early', async () => {
+  // A child can exit before draining its prompt: stdin.end() then emits 'error'
+  // (EPIPE / 'write EOF'). The guard in run() must keep runOneShotPrompt settling.
+  const spawn = () => {
+    const stdin = new EventEmitter();
+    stdin.end = () => stdin.emit('error', new Error('write EOF'));
+    return Object.assign(Promise.resolve({ stdout: 'raw' }), { child: { stdin } });
+  };
+  const out = await runOneShotPrompt('ollama', 'llama', 'p', { spawn });
+  assert.equal(out, 'raw');
 });
 
 test('the standalone executor delivers the full prompt to a real child', async () => {

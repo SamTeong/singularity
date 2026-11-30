@@ -5,31 +5,48 @@
 //   node scripts/check-instructions.mjs            check the repo, exit 1 on problems
 //   node scripts/check-instructions.mjs --root <d> check another root (tests)
 //
-// Covers CLAUDE.md, AGENTS.md, .claude/rules/**, .claude/rules-reference/**,
-// .claude/agents/*.md, .claude/skills/*/SKILL.md and openspec/specs/**/*.md.
+// Covers CLAUDE.md and AGENTS.md at any depth, .claude/rules/**,
+// .claude/rules-reference/**, .claude/agents/*.md, .claude/skills/*/SKILL.md
+// and openspec/specs/**/*.md. node_modules, .git, target and git-ignored
+// directories are not walked. Exits 2 when the root is missing/empty or
+// --root is given without a value.
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const SKIP_DIRS = new Set(['node_modules', '.git']);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'target']);
 
-function walk(dir, accept, out = []) {
+function walk(dir, accept, out = [], skip = new Set()) {
   if (!existsSync(dir)) return out;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, accept, out);
-    else if (accept(entry.name)) out.push(full);
+    if (entry.isDirectory()) {
+      if (!skip.has(full)) walk(full, accept, out, skip);
+    } else if (accept(entry.name)) out.push(full);
   }
   return out;
 }
 
+/** Absolute paths of git-ignored directories under root, best effort. */
+function gitIgnoredDirs(root) {
+  const res = spawnSync(
+    'git',
+    ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+    { encoding: 'utf8' },
+  );
+  if (res.status !== 0 || !res.stdout) return new Set();
+  return new Set(res.stdout.split('\0').filter(Boolean).map((p) => join(root, p.replace(/\/$/, ''))));
+}
+
 const isMd = (name) => name.toLowerCase().endsWith('.md');
+const isInstruction = (name) => name === 'CLAUDE.md' || name === 'AGENTS.md';
 
 /** Every instruction file under root, as absolute paths. */
 export function collectFiles(root) {
-  const files = ['CLAUDE.md', 'AGENTS.md'].map((f) => join(root, f)).filter(existsSync);
+  const files = walk(root, isInstruction, [], gitIgnoredDirs(root));
   files.push(...walk(join(root, '.claude', 'rules'), isMd));
   files.push(...walk(join(root, '.claude', 'rules-reference'), isMd));
   const agents = join(root, '.claude', 'agents');
@@ -116,9 +133,13 @@ export function extractRefs(text) {
     for (const m of line.matchAll(/\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^)]*["'])?\s*\)/g)) {
       refs.push({ line: idx + 1, kind: 'link', target: m[1] });
     }
-    const imp = line.match(/^@(\S+)\s*$/);
-    if (imp && (imp[1].includes('/') || /\.[A-Za-z0-9]+$/.test(imp[1]))) {
-      refs.push({ line: idx + 1, kind: '@import', target: imp[1] });
+    const whole = line.match(/^@(\S+)\s*$/)?.[1];
+    const inline = [...line.matchAll(/(?:^|\s)@([\w./-]+\.[A-Za-z0-9]+)/g)].map((m) => m[1]);
+    const targets = whole ? [whole, ...inline.filter((t) => t !== whole)] : inline;
+    for (const target of targets) {
+      if (target.includes('/') || /\.[A-Za-z0-9]+$/.test(target)) {
+        refs.push({ line: idx + 1, kind: '@import', target });
+      }
     }
   });
   return refs;
@@ -166,14 +187,27 @@ export function checkRoot(root = DEFAULT_ROOT) {
 
 function main(argv) {
   const i = argv.indexOf('--root');
-  const root = i >= 0 ? resolve(argv[i + 1] ?? '.') : DEFAULT_ROOT;
+  if (i >= 0 && (!argv[i + 1] || argv[i + 1].startsWith('--'))) {
+    console.error('check-instructions: --root needs a directory value');
+    process.exit(2);
+  }
+  const root = i >= 0 ? resolve(argv[i + 1]) : DEFAULT_ROOT;
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    console.error(`check-instructions: root is not a directory: ${root}`);
+    process.exit(2);
+  }
+  const files = collectFiles(root);
+  if (!files.length) {
+    console.error(`check-instructions: no instruction files under ${root}`);
+    process.exit(2);
+  }
   const problems = checkRoot(root);
   for (const p of problems) console.error(`${p.file}:${p.line}: ${p.message}`);
   if (problems.length) {
     console.error(`check-instructions: ${problems.length} problem(s)`);
     process.exit(1);
   }
-  console.log(`check-instructions: ${collectFiles(root).length} files ok`);
+  console.log(`check-instructions: ${files.length} files ok`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) main(process.argv.slice(2));

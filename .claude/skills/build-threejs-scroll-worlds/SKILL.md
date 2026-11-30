@@ -9,7 +9,7 @@ Build one detailed real-time world and use native document scroll as its determi
 
 The mechanism is **one persistent Three.js world + one normalized reversible scroll state**. If removing either makes the experience collapse into stacked sections, this skill applies.
 
-The exact [Kage demo](demo/index.html) proves the quality bar; it is staging, not a mandatory subject or layout. Use its detailed anatomy only when the requested direction benefits from it: [references/kage-anatomy.md](references/kage-anatomy.md).
+The exact [Kage demo](demo/index.html) proves the quality bar; it is staging, not a mandatory subject or layout. Use its detailed anatomy only when the requested direction benefits from it: `references/kage-anatomy.md` (not shipped).
 
 ## Route the request correctly
 
@@ -25,11 +25,11 @@ Do not disguise a video as Three.js. The public [oso95/scroll-world](https://git
 
 Before implementing a new world, read:
 
-- [references/world-bible.md](references/world-bible.md) for intake, art direction, scene, material, texture, and interaction ledgers;
-- [references/realtime-architecture.md](references/realtime-architecture.md) for the scene graph, conductor, camera, loading, interaction, and lifecycle patterns;
-- [references/quality-and-qa.md](references/quality-and-qa.md) before optimization and final verification.
+- `references/world-bible.md` (not shipped) for intake, art direction, scene, material, texture, and interaction ledgers;
+- `references/realtime-architecture.md` (not shipped) for the scene graph, conductor, camera, loading, interaction, and lifecycle patterns;
+- `references/quality-and-qa.md` (not shipped) before optimization and final verification.
 
-Copy [references/scroll-conductor.js](references/scroll-conductor.js) when a project needs a portable native-scroll conductor rather than a framework-specific implementation.
+Copy `references/scroll-conductor.js` (not shipped) when a project needs a portable native-scroll conductor rather than a framework-specific implementation.
 
 ## Start with the output, not the template
 
@@ -167,7 +167,7 @@ Use a coherent PBR surface stack where it improves the image:
 - Match emissive geometry, glow sprites, actual light intensity, and bloom threshold so lamps feel luminous without bleaching the frame.
 - Use post-processing after the unprocessed frame is composed. Bloom, vignette, grain, chromatic separation, and depth of field must not hide weak materials or framing.
 
-Record the detailed surface and light plan in the ledgers from [references/world-bible.md](references/world-bible.md).
+Record the detailed surface and light plan in the ledgers from `references/world-bible.md` (not shipped).
 
 ## Map native scroll to deterministic state
 
@@ -184,7 +184,7 @@ rig.smooth = reduceMotion
 
 Use exact progress for navigation, URLs, accessibility, foreground ownership, and interaction gating. Use smoothed progress for camera and visual interpolation only. The same scroll position must recreate the same state forward, backward, after a fast jump, and after reload.
 
-Use [references/scroll-conductor.js](references/scroll-conductor.js) as the baseline implementation. Keep native scroll as the source of truth; never integrate wheel delta into story position.
+Use `references/scroll-conductor.js` (not shipped) as the baseline implementation. Keep native scroll as the source of truth; never integrate wheel delta into story position.
 
 ## Author the camera as cinematography
 
@@ -226,7 +226,7 @@ Scroll owns macro movement. Pointer, touch, and keyboard interactions own local 
 - On touch, use tap-to-focus then tap-to-activate when accidental activation would be costly. Keep hit targets at least 44 CSS px in the DOM proxy.
 - Make decorative particle trails and cursor effects optional, camera-relative where appropriate, and disabled for coarse pointers or reduced motion.
 
-Write the interaction matrix before implementation; use the pattern in [references/world-bible.md](references/world-bible.md).
+Write the interaction matrix before implementation; use the pattern in `references/world-bible.md` (not shipped).
 
 ## Keep the DOM story semantic
 
@@ -281,7 +281,7 @@ These are starting envelopes, not success claims. Measure CPU, GPU, texture memo
 
 ## Verify the whole journey
 
-Follow [references/quality-and-qa.md](references/quality-and-qa.md). At minimum verify:
+Follow `references/quality-and-qa.md` (not shipped). At minimum verify:
 
 - every camera endpoint at 1440×900, 768×1024, and 390×844;
 - slow, fast, reverse, scrollbar-drag, anchor navigation, reload-at-depth, and resize between chapters;

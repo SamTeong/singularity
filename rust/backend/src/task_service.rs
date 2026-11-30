@@ -1223,9 +1223,9 @@ impl TaskService {
     /// The `output` and `input` bus listener (`tasks.mjs` `initTasks`):
     /// records each agent's rolling ANSI-stripped tail and hands the limit
     /// loop an enter event when the tail matches [`classify_limit`]. Output
-    /// never clears (a TUI repaint proves nothing); input with visible content
-    /// to a limited card drops its tail and hands the loop a clear event, so
-    /// a limit that still holds re-flags when Claude reprints the phrase.
+    /// never clears (a TUI repaint proves nothing); visible input to a live
+    /// card hands the loop a clear event, dropping the tail only while it still
+    /// matches, so a limit that holds re-flags when Claude reprints the phrase.
     ///
     /// Holds a `Weak`, like the crons status listener: the bus is reachable
     /// from the service (`self.bus`), so a strong capture would close the
@@ -1257,11 +1257,32 @@ impl TaskService {
             let data = strip_ansi(data);
             if is_input {
                 // Escape-only input (focus/mouse reports, arrow keys) is not
-                // a resume.
+                // a resume, and a card already Done (the window before its
+                // session mapping goes) ignores input like Node's guard.
                 if data.is_empty() {
                     return;
                 }
-                service.state.lock().unwrap().tails.remove(id);
+                {
+                    let mut state = service.state.lock().unwrap();
+                    let ignored = state
+                        .tasks
+                        .iter()
+                        .find(|task| task.id == tid)
+                        .is_none_or(|task| task.column == "done");
+                    if ignored {
+                        return;
+                    }
+                    // Drop only a tail that could re-flag the card: a running
+                    // session keeps its window, so a keystroke between two
+                    // chunks cannot erase half a split limit phrase.
+                    if state
+                        .tails
+                        .get(id)
+                        .is_some_and(|tail| classify_limit(tail).is_some())
+                    {
+                        state.tails.remove(id);
+                    }
+                }
                 let _ = tx.send(LimitEvent::Clear { id: tid });
                 return;
             }
@@ -3041,6 +3062,151 @@ mod tests {
             assert_eq!(task_field(&service, "t1", "state"), "usage-limited");
             assert_eq!(task_field(&service, "t1", "limitPrevState"), "implementing");
             assert_eq!(task_field(&service, "t1", "transitions"), json!([]));
+            let _ = tx.send(true);
+        });
+    }
+
+    // VERIFY: tasks-tests-limit-split-input
+    /// A keystroke on a card that is not in an overlay keeps its rolling tail:
+    /// the tail exists to absorb chunk splits, so input drops one only while it
+    /// still matches a limit phrase.
+    #[test]
+    fn input_to_a_running_card_keeps_a_split_limit_phrase() {
+        run(async {
+            let fixture = Fixture::new("limit-split-input");
+            std::fs::write(
+                fixture.config().tasks_file,
+                r#"{"tasks":[{"id":"t1","title":"T","description":"D","repo":"/r","kind":"plain","ticketDir":"/t","reportDir":"/t","column":"inprogress","state":"implementing","transitions":[],"sessionId":"session-0"}],"history":[]}"#,
+            )
+            .unwrap();
+            let (service, bus) = service(
+                &fixture,
+                FakeSpawner::new(),
+                FakeGit::new(),
+                fixed_clock(1000),
+            );
+            service.load().await;
+            let (tx, rx) = watch::channel(false);
+            service.start_background(&tokio::runtime::Handle::current(), rx);
+            let output = |data: &str| {
+                bus.emit(&BusEvent::Output {
+                    id: "session-0".to_owned(),
+                    data: data.to_owned(),
+                })
+            };
+            let input = |data: &str| {
+                bus.emit(&BusEvent::Input {
+                    id: "session-0".to_owned(),
+                    data: data.to_owned(),
+                })
+            };
+
+            output("you have reached your session");
+            input("a");
+            output(" usage limit");
+            wait_for_state(&service, "t1", "usage-limited").await;
+            assert_eq!(task_field(&service, "t1", "limitPrevState"), "implementing");
+            let _ = tx.send(true);
+        });
+    }
+
+    // VERIFY: tasks-tests-limit-done-input
+    /// Input to a card already in Done is ignored, like Node's `column ===
+    /// 'done'` guard: the window between the durable Done persist and the
+    /// session-mapping removal must not clear an overlay or drop its tail.
+    #[test]
+    fn input_to_a_done_card_is_ignored() {
+        run(async {
+            let fixture = Fixture::new("limit-done-input");
+            let (service, bus) = service(
+                &fixture,
+                FakeSpawner::new(),
+                FakeGit::new(),
+                fixed_clock(1000),
+            );
+            service.seed(Task {
+                column: "done".to_owned(),
+                state: "usage-limited".to_owned(),
+                limit_prev_state: Some("complete".to_owned()),
+                limit_reset_at: Some(5000),
+                session_id: Some("session-0".to_owned()),
+                done_at: Some(900),
+                ..task("t1")
+            });
+            service
+                .state
+                .lock()
+                .unwrap()
+                .tails
+                .insert("session-0".to_owned(), "reached your session usage limit".to_owned());
+            let (tx, rx) = watch::channel(false);
+            service.start_background(&tokio::runtime::Handle::current(), rx);
+
+            bus.emit(&BusEvent::Input {
+                id: "session-0".to_owned(),
+                data: "\r".to_owned(),
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(task_field(&service, "t1", "state"), "usage-limited");
+            assert_eq!(task_field(&service, "t1", "limitResetAt"), json!(5000));
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .tails
+                    .contains_key("session-0"),
+                "the tail survives input to a Done card"
+            );
+            let _ = tx.send(true);
+        });
+    }
+
+    // VERIFY: tasks-tests-limit-resume-race
+    /// The ordering guarantee both handler rewrites exist for: a clear queued
+    /// behind an enter must not swallow the overlay Claude reprints right after
+    /// the resume (port of Node's `resume followed immediately by a fresh limit
+    /// message keeps the fresh overlay`).
+    #[test]
+    fn a_resume_followed_by_a_fresh_limit_message_keeps_the_fresh_overlay() {
+        run(async {
+            let fixture = Fixture::new("limit-race");
+            std::fs::write(
+                fixture.config().tasks_file,
+                r#"{"tasks":[{"id":"t1","title":"T","description":"D","repo":"/r","kind":"plain","ticketDir":"/t","reportDir":"/t","column":"inprogress","state":"working","transitions":[],"sessionId":"session-0"}],"history":[]}"#,
+            )
+            .unwrap();
+            let (service, bus) = service(
+                &fixture,
+                FakeSpawner::new(),
+                FakeGit::new(),
+                fixed_clock(1000),
+            );
+            service.load().await;
+            let (tx, rx) = watch::channel(false);
+            service.start_background(&tokio::runtime::Handle::current(), rx);
+            let output = |data: &str| {
+                bus.emit(&BusEvent::Output {
+                    id: "session-0".to_owned(),
+                    data: data.to_owned(),
+                })
+            };
+            let input = |data: &str| {
+                bus.emit(&BusEvent::Input {
+                    id: "session-0".to_owned(),
+                    data: data.to_owned(),
+                })
+            };
+
+            output("reached your session usage limit");
+            output(&"paint ".repeat(100));
+            wait_for_state(&service, "t1", "usage-limited").await;
+
+            input("\r");
+            output("reached your session usage limit");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(task_field(&service, "t1", "state"), "usage-limited");
+            assert_eq!(task_field(&service, "t1", "limitPrevState"), "working");
             let _ = tx.send(true);
         });
     }

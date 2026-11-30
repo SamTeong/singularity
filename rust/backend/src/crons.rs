@@ -118,8 +118,11 @@ pub struct CronJob {
     /// `"idle"` (auto-killed after sustained idle) or `"exited"` (ended by itself).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_end: Option<String>,
+    /// Node writes `lastRunDurationMs: null` when the run had no `lastFiredAt`
+    /// (`crons.mjs`), so the outer `Option` is key presence and the inner one
+    /// the value; only a missing outcome omits the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_run_duration_ms: Option<i64>,
+    pub last_run_duration_ms: Option<Option<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_tail: Option<String>,
 }
@@ -1213,7 +1216,7 @@ impl CronsService {
         let job = &mut staged[index];
         job.last_run_ended_at = Some(now);
         job.last_run_end = Some(end.to_owned());
-        job.last_run_duration_ms = job.last_fired_at.map(|fired| now - fired);
+        job.last_run_duration_ms = Some(job.last_fired_at.map(|fired| now - fired));
         job.last_run_tail = Some(tail);
         match self.persist(&staged) {
             Ok(()) => {
@@ -2536,6 +2539,79 @@ mod tests {
             registry.get_buf(&third).is_empty(),
             "the exiting ring is released"
         );
+    }
+
+    // VERIFY: crons-run-outcome-null-duration
+    /// Node records `lastRunDurationMs: null` when the run has no `lastFiredAt`
+    /// (a recovered record whose `pendingRunAt` was absent); the key must still
+    /// be present on the wire and on disk.
+    #[test]
+    fn a_run_end_without_a_start_time_records_an_explicit_null_duration() {
+        let fixture = Fixture::new();
+        let (service, _, _, bus) = fixture.setup();
+        service.init(None);
+        let events = subscribe_events(&bus);
+        let id = service.create(&body(&fixture, "legacy"), None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session = "legacy-session";
+        {
+            let mut state = service.state.lock().unwrap();
+            let record = state.jobs.iter_mut().find(|job| job.id == id).unwrap();
+            record.last_session_id = Some(session.to_owned());
+            record.last_fired_at = None;
+        }
+        service.sessions.lock().unwrap().insert(session.to_owned());
+        events.lock().unwrap().clear();
+
+        service.on_status(session, Status::Exited);
+        let snapshot = service.snapshot_value();
+        let ended = job(&snapshot, &id);
+        assert_eq!(ended["lastRunEnd"], json!("exited"));
+        assert_eq!(
+            ended.get("lastRunDurationMs"),
+            Some(&Value::Null),
+            "explicit null, key present"
+        );
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_file()).unwrap()).unwrap();
+        assert_eq!(
+            stored["crons"][0].get("lastRunDurationMs"),
+            Some(&Value::Null)
+        );
+        assert_eq!(events.lock().unwrap().len(), 1, "one crons snapshot");
+    }
+
+    // VERIFY: crons-run-outcome-persist-failure
+    /// A failed outcome write (`recordRunEnd`'s catch) leaves the job untouched
+    /// and emits nothing, so memory never diverges from the failed disk state.
+    #[test]
+    fn a_failed_run_outcome_write_leaves_the_job_and_emits_nothing() {
+        let fixture = Fixture::new();
+        let (service, _, _, bus) = fixture.setup();
+        service.init(None);
+        let events = subscribe_events(&bus);
+        let id = service.create(&body(&fixture, "outcome failure"), None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session = service.run(&id).unwrap()["id"].as_str().unwrap().to_owned();
+        let before = service.snapshot_value();
+
+        let file = fixture.state_file();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap(); // atomic rename cannot replace a directory
+        events.lock().unwrap().clear();
+
+        fixture.advance(1000);
+        service.on_status(&session, Status::Exited);
+        let snapshot = service.snapshot_value();
+        assert_eq!(snapshot, before, "the failed write changes nothing");
+        assert!(events.lock().unwrap().is_empty(), "no emit on a failed write");
+        for field in ["lastRunEndedAt", "lastRunEnd", "lastRunDurationMs", "lastRunTail"] {
+            assert!(job(&snapshot, &id).get(field).is_none(), "{field} absent");
+        }
     }
 
     // VERIFY: wave3-fix-crons-11
