@@ -39,7 +39,7 @@ import { Stamp, StatusLegend, SegmentBar, toneHue } from 'phosphor-console-theme
 import { getDomainState, DOMAIN_STATE_ORDER } from '@/lib/domainState.js';
 import { insetQuery } from '@/lib/sheetInset.js';
 import { PHONE_QUERY, TABLET_QUERY } from '@/shell/breakpoints.js';
-import { COLUMNS, COLUMN_DOMAIN, cardDomainId, isLimitState, taskStateLabel } from '@/features/tasks/taskDomain.js';
+import { COLUMNS, COLUMN_DOMAIN, cardDomainId, taskStateBadge } from '@/features/tasks/taskDomain.js';
 import { matchesTags as matchesAnyTag, compareHistory } from '@/features/tasks/historySort.mjs';
 
 // Read the reduced-motion preference once at mount for the transcript sheet —
@@ -888,6 +888,9 @@ export default function TasksBoard({ tasks, history, agents, stats, onSelect, on
                     // (the default skin), where the result is never used but this
                     // ran on every card on every render (agents/stats poll tick).
                     const dom = phosphor ? getDomainState(cardDomainId(task, agent)) : null;
+                    // The state badge beside the pill — `dom` is null under ZAPAC,
+                    // where the badge's tone/filled go unused (see taskStateBadge).
+                    const badge = taskStateBadge(task, agent, dom);
                     // Board card click now opens the right-sliding detail panel
                     // (the panel's "Open session"/"View transcript" actions re-home
                     // what the card click used to do directly). Done cards and
@@ -951,12 +954,17 @@ export default function TasksBoard({ tasks, history, agents, stats, onSelect, on
                             `state`/`agent.status` string — sourced from
                             `lib/domainState.js` (already resolved above as
                             `dom`), never a second hardcoded copy. ZAPAC keeps
-                            the original literal status word untouched. */}
+                            the original literal status word untouched. A limit
+                            overlay is the one exception: the pill cannot show
+                            it, so it renders the literal state text
+                            (`taskStateLabel`) in the caution tone instead of
+                            the resting domain pair — see `taskStateBadge` in
+                            taskDomain.js. */}
                         <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', mb: '9px' }}>
                           {agent && <StatusPill status={KIND[agent.status] ?? 'review'}>{phosphor ? `${dom.jp} ${dom.en}` : agent.status}</StatusPill>}
-                          {task.state && (!agent || isLimitState(task)) && (phosphor
-                            ? <Stamp tone={dom.tone} filled={dom.filled} size="sm">{isLimitState(task) ? taskStateLabel(task) : `${dom.jp} ${dom.en}`}</Stamp>
-                            : <Chip size="small" label={taskStateLabel(task)} sx={(t) => statePill(t)} />)}
+                          {badge && (phosphor
+                            ? <Stamp tone={badge.tone} filled={badge.filled} size="sm">{badge.limit ? badge.text : badge.domainText}</Stamp>
+                            : <Chip size="small" label={badge.text} sx={(t) => statePill(t)} />)}
                           <Typography variant="code" sx={(t) => (phosphor
                             ? { ml: 'auto', fontSize: 10, color: t.nerv.hue.amber, fontFamily: t.nerv.fonts.mono, letterSpacing: '.08em', whiteSpace: 'nowrap' }
                             : { ml: 'auto', fontSize: 11, color: 'text.disabled' })}>

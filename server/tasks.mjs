@@ -37,6 +37,10 @@ const RETENTION_MS = 7 * 24 * 3600 * 1000; // Done cards auto-conclude to histor
 export const USAGE_LIMIT_RE = /reached your session usage limit/;
 export const RATE_LIMIT_RE = /Request rejected \(429\)/;
 const RATE_LIMIT_TAIL_CHARS = 400;
+// A limit clear that cannot persist leaves the card still due; the reset timer
+// retries it after this delay (Rust `LIMIT_RETRY_DELAY`) instead of stranding
+// the card until the hourly retention sweep. Overridable for tests.
+const LIMIT_RETRY_MS = Number(process.env.SING_LIMIT_RETRY_MS) || 30_000;
 // Escape sequences (CSI, OSC, other ESC forms) and C0 controls except \t \n \r.
 const ANSI_RE = new RegExp([
   '\\x1b\\[[0-?]*[ -/]*[@-~]',
@@ -247,14 +251,17 @@ export function initTasks(log) {
     }).catch((e) => logger?.warn({ err: e.message, id }, 'rate-limit update failed'));
   });
   // Input to a limited session is a resume attempt: clear the overlay and drop
-  // the stale tail. If the limit still holds, Claude reprints the phrase and
-  // the output watcher re-flags. Escape-only input (focus/mouse reports, arrow
+  // a tail that still matches. If the limit still holds, Claude reprints the
+  // phrase and the output watcher re-flags. Escape-only input (focus/mouse reports, arrow
   // keys) is not a resume.
   reg.bus.on('input', async ({ id, data }) => {
     const tid = taskBySession.get(id);
     const t = tid ? tasks.get(tid) : null;
     if (!t || t.column === 'done' || !stripAnsi(String(data))) return;
-    tails.delete(id);
+    // Drop only a tail that could re-flag the card: a running session keeps its
+    // window, so a keystroke between two chunks cannot erase half a split
+    // limit phrase.
+    if (classifyLimit(tails.get(id) || '')) tails.delete(id);
     await serialized(() => {
       if (tasks.get(tid)?.sessionId === id) return clearLimitInner(tid);
     }).catch((e) => logger?.warn({ err: e.message, id }, 'limit clear failed'));
@@ -269,14 +276,22 @@ function syncLimitTimer(t) {
   limitTimers.delete(t.id);
   if (t.state !== 'usage-limited' || t.limitResetAt == null) return;
   const at = t.limitResetAt;
-  limitTimers.set(t.id, setTimeout(() => {
-    limitTimers.delete(t.id);
-    const cur = tasks.get(t.id);
-    if (!cur || cur.state !== 'usage-limited' || cur.limitResetAt !== at) return;
-    if (Date.now() < at) return syncLimitTimer(cur);
-    if (cur.sessionId) tails.delete(cur.sessionId);
-    serialized(() => clearLimitInner(cur.id)).catch((e) => logger?.warn({ err: e.message, id: cur.id }, 'limit clear failed'));
-  }, Math.min(Math.max(0, at - Date.now()), 2 ** 31 - 1)).unref());
+  const arm = (delay) => {
+    limitTimers.set(t.id, setTimeout(() => {
+      limitTimers.delete(t.id);
+      const cur = tasks.get(t.id);
+      if (!cur || cur.state !== 'usage-limited' || cur.limitResetAt !== at) return;
+      if (Date.now() < at) return syncLimitTimer(cur);
+      if (cur.sessionId) tails.delete(cur.sessionId);
+      serialized(() => clearLimitInner(cur.id)).catch((e) => {
+        logger?.warn({ err: e.message, id: cur.id }, 'limit clear failed');
+        // Still due: retry the clear (Rust's `LIMIT_RETRY_DELAY`) instead of
+        // stranding the card until the hourly retention sweep.
+        if (tasks.get(cur.id)?.state === 'usage-limited') arm(LIMIT_RETRY_MS);
+      });
+    }, delay).unref());
+  };
+  arm(Math.min(Math.max(0, at - Date.now()), 2 ** 31 - 1));
 }
 
 // Drop a limit overlay: restore the state it covered (the column's first state

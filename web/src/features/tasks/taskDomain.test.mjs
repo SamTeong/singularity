@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { COLUMNS, COLUMN_DOMAIN, cardDomainId, firstEnteredAt, isLimitState, taskStateLabel } from './taskDomain.js';
+import { COLUMNS, COLUMN_DOMAIN, cardDomainId, firstEnteredAt, isLimitState, taskStateBadge, taskStateLabel } from './taskDomain.js';
 // Relative, not the `@/` alias — Node's test runner doesn't resolve it (see
 // theme/resolveSkin.js's doc comment for the same note).
 import { DOMAIN_STATE } from '../../lib/domainState.js';
@@ -65,7 +65,10 @@ test('firstEnteredAt returns null for a never-entered column or missing history'
 
 test('taskStateLabel appends the local reset time to a usage limit only', () => {
   const resetAt = new Date(2026, 0, 10, 15, 5).getTime(); // local 15:05
-  assert.equal(taskStateLabel({ state: 'usage-limited', limitResetAt: resetAt }), 'usage-limited · resets 15:05');
+  // Pin `now` to the reset's own day: the default (Date.now()) would make this
+  // assertion depend on the host clock.
+  const now = new Date(2026, 0, 10, 9, 0).getTime();
+  assert.equal(taskStateLabel({ state: 'usage-limited', limitResetAt: resetAt }, now), 'usage-limited · resets 15:05');
   assert.equal(taskStateLabel({ state: 'usage-limited' }), 'usage-limited');
   assert.equal(taskStateLabel({ state: 'rate-limited', limitResetAt: resetAt }), 'rate-limited');
   assert.equal(taskStateLabel({ state: 'implementing' }), 'implementing');
@@ -84,4 +87,34 @@ test('isLimitState covers both overlay limit states only', () => {
   assert.equal(isLimitState({ state: 'rate-limited' }), true);
   assert.equal(isLimitState({ state: 'implementing' }), false);
   assert.equal(isLimitState({}), false);
+});
+
+test('taskStateBadge hides the state badge when an agent pill already shows it', () => {
+  assert.equal(taskStateBadge({ state: 'implementing' }, { status: 'running' }, DOMAIN_STATE.running), null);
+});
+
+test('taskStateBadge shows the resting domain pair when no agent is attached', () => {
+  const badge = taskStateBadge({ state: 'implementing' }, undefined, DOMAIN_STATE.running);
+  assert.deepEqual(badge, { limit: false, text: 'implementing', domainText: '稼働 RUNNING', tone: 'mint', filled: false });
+});
+
+test('taskStateBadge keeps a limit overlay beside the agent pill, in the caution tone', () => {
+  const now = new Date(2026, 0, 10, 9, 0).getTime();
+  const resetAt = new Date(2026, 0, 10, 15, 5).getTime();
+  // Agent attached: the resting domain would be the agent's nominal mint.
+  const badge = taskStateBadge({ state: 'usage-limited', limitResetAt: resetAt }, { status: 'running' }, DOMAIN_STATE.running, now);
+  assert.deepEqual(badge, {
+    limit: true,
+    text: 'usage-limited · resets 15:05',
+    domainText: '稼働 RUNNING',
+    tone: 'amber',
+    filled: false,
+  });
+  assert.notEqual(badge.tone, DOMAIN_STATE.running.tone);
+});
+
+test('taskStateBadge covers rate-limited and the dom-less (ZAPAC board) call', () => {
+  const badge = taskStateBadge({ state: 'rate-limited' }, { status: 'exited' }, null);
+  assert.deepEqual(badge, { limit: true, text: 'rate-limited', domainText: null, tone: 'amber', filled: false });
+  assert.equal(taskStateBadge({}, { status: 'running' }, DOMAIN_STATE.running), null);
 });

@@ -5,7 +5,10 @@
 //     ~/.agents/.harness-usage-report/state/cost-state/<session_id>.json
 // (last write per session wins ≈ final snapshot). The harness-usage-report SessionEnd
 // hook then projects that JSON into stats.csv and archives it to sessions.jsonl.
-// It also appends a deduped per-render row to state/cost-history.jsonl (appendHistory).
+// It also appends a deduped per-render row to state/cost-history.jsonl (appendHistory)
+// and writes the account-wide 5h/7d reading to ~/.agents/.usage/claude.json
+// (writeUsage). That one is a machine-wide handoff channel for running agents, so it
+// sits outside USAGE_REPORT_STATE and is not report state.
 //
 // Everything below the contract renders the three-line status display: model,
 // context usage bar, cost / rate limits (5h/7d) / dir, worktree, git status.
@@ -28,8 +31,21 @@ try { d = JSON.parse(raw); } catch { process.exit(0); }
 
 const stateRoot = process.env.USAGE_REPORT_STATE || join(homedir(), ".agents", ".harness-usage-report", "state");
 const stateDir = join(stateRoot, "cost-state");
-const checkout = fileURLToPath(new URL("../../../../", import.meta.url));
-const inHomeCheckout = existsSync(join(checkout, "skill-scopes.json"));
+// Skill-scope root. Walk up from this script for the Home checkout's
+// skill-scopes.json; a copy installed outside it (e.g. ~/.claude/statusline.mjs from
+// `install --with-statusline`) finds none, so fall back to the machine-wide root.
+// Never guess a `../home` sibling: from a depth-1 install that resolved to C:\home
+// and silently dropped every --add-dir scope.
+function locateScopes() {
+  let dir = fileURLToPath(new URL(".", import.meta.url));
+  for (;;) {
+    if (existsSync(join(dir, "skill-scopes.json"))) return { scopesRoot: join(dir, "skill-scopes"), inCheckout: true };
+    const up = resolve(dir, "..");
+    if (up === dir) return { scopesRoot: join(homedir(), ".agents", "skill-scopes"), inCheckout: false };
+    dir = up;
+  }
+}
+const { scopesRoot, inCheckout: inHomeCheckout } = locateScopes();
 
 // --- Contract: persist the raw payload ---
 const g = (...path) => {
@@ -72,13 +88,20 @@ function writeUsage(prevFile) {
   const out = join(dir, "claude.json");
   let current = null;
   try { current = JSON.parse(readFileSync(out, "utf8")); } catch { /* no reading yet */ }
-  if (inHomeCheckout) {
-    // Home's usage meter needs fresh timestamps. Limit the refresh to one write per five seconds.
-    const currentMs = Date.parse(current?.sampled_at ?? "");
-    if (Number.isFinite(currentMs) && Date.now() - currentMs < 5_000) return;
-  } else {
+  // One write per five seconds, in both layouts: the statusline renders several
+  // times per turn and this file is shared by every session on the machine.
+  const currentMs = Date.parse(current?.sampled_at ?? "");
+  if (Number.isFinite(currentMs) && Date.now() - currentMs < 5_000) return;
+  // A stored reading whose window already reset must be replaced even when the
+  // percentages match, or consumers keep reading the expired resets_at as fresh.
+  const expired = (w) => { const t = Date.parse(w?.resets_at ?? ""); return Number.isFinite(t) && t <= Date.now(); };
+  const staleWindow = expired(current?.five_hour) || expired(current?.seven_day);
+  if (!inHomeCheckout && !staleWindow) {
     // An idle standalone session should not displace another session's reading with unchanged values.
-    const sig = (o) => JSON.stringify([o?.rate_limits?.five_hour?.used_percentage, o?.rate_limits?.seven_day?.used_percentage]);
+    const sig = (o) => JSON.stringify([
+      o?.rate_limits?.five_hour?.used_percentage, o?.rate_limits?.five_hour?.resets_at,
+      o?.rate_limits?.seven_day?.used_percentage, o?.rate_limits?.seven_day?.resets_at,
+    ]);
     let prev = null;
     try { prev = JSON.parse(readFileSync(prevFile, "utf8")); } catch { /* first render of this session */ }
     if (prev && sig(prev) === sig(d) && current && current.session_id !== sid) return;
@@ -259,8 +282,6 @@ if (currentDir && isDir(currentDir)) {
 const dirDisplay = repoRoot || "";
 
 // --- Skill scopes added via --add-dir ---
-const homeCheckout = inHomeCheckout ? checkout : resolve(checkout, "..", "home");
-const scopesRoot = join(homeCheckout, "skill-scopes");
 const scopes = (g("workspace", "added_dirs") || [])
   .filter((p) => {
     if (typeof p !== "string" || !isAbsolute(p)) return false;

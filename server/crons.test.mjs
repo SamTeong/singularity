@@ -219,3 +219,19 @@ test('run outcome: a session whose job was deleted is ignored', async () => {
   assert.deepEqual(fixture.events, []);
   assert.deepEqual(fixture.kills, [agent.id]);
 });
+
+test('run outcome: a failed outcome write leaves the job and emits no cron state', async () => {
+  const { fixture, crons } = await isolatedScheduledCron();
+  crons.initCrons(null);
+  const job = crons.createCron({ title: 'outcome failure', cronExpr: '0 0 * * *', description: 'p', cwd: 'C:\\x', enabled: false });
+  const agent = await crons.runCron(job.id);
+  fixture.buf = 'crashed';
+  fixture.failWrite = true;
+  fixture.events.length = 0;
+  assert.doesNotThrow(() => fixture.status({ id: agent.id, status: 'exited' }));
+  const after = crons.snapshotCrons().find((entry) => entry.id === job.id);
+  assert.equal(after.lastSessionId, agent.id);
+  for (const field of RUN_OUTCOME_FIELDS) assert.equal(field in after, false, `${field} not recorded`);
+  for (const field of RUN_OUTCOME_FIELDS) assert.equal(field in JSON.parse(fixture.written).crons[0], false, `${field} not on disk`);
+  assert.deepEqual(fixture.events, [], 'a failed write emits nothing');
+});

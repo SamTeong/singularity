@@ -8,6 +8,7 @@
 // theme/resolveSkin.js's doc comment for the same note), and this module now
 // has a co-located *.test.mjs that imports it directly.
 import { KIND, KIND_TO_DOMAIN } from '../../lib/agentStatus.js';
+import { getDomainState } from '../../lib/domainState.js';
 
 // Single source of column metadata — id, display label, and its shared
 // domain-state id (design.md D4: todo≈queued/idle, inprogress≈running/nominal,
@@ -69,6 +70,43 @@ export const taskStateLabel = (task, now = Date.now()) => {
   resetDay.setHours(0, 0, 0, 0);
   const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   return `usage-limited · resets ${resetDay > today ? `${date} ${clock}` : clock}`;
+};
+
+// A limit overlay is a recoverable block, not a failed task, so it takes the
+// shared caution tone rather than the nominal tone of the agent/column it sits
+// on — with an agent attached the old code drew two badges in the same mint,
+// reading as one state split in two.
+const LIMIT_DOMAIN = getDomainState('review');
+
+/**
+ * The task-state badge a board card / dossier head shows beside the status
+ * pill, or `null` when there is none. Without an agent the badge is the
+ * resting domain state; with an agent the pill already carries it, so only a
+ * limit overlay (OVERLAY_STATES) still gets a badge — a pill cannot convey a
+ * limit, and without the badge the card would read as nominal. A limit badge
+ * shows the literal state text (`taskStateLabel`) in the caution tone instead
+ * of the resting bilingual domain pair.
+ * @param {{ state?: string, limitResetAt?: number }} task
+ * @param {{ status: string }|undefined} agent
+ * @param {import('@/lib/domainState.js').DomainStateEntry|null} [dom] resting
+ *   domain entry; read only for a non-limit badge (the board skips the
+ *   lookup under ZAPAC, where its tone/filled go unused)
+ * @param {number} [now] epoch ms, injectable for tests
+ * @returns {{ limit: boolean, text: string, domainText: string|null,
+ *   tone: import('phosphor-console-theme/components').Tone|undefined,
+ *   filled: boolean|undefined }|null}
+ */
+export const taskStateBadge = (task, agent, dom = null, now = Date.now()) => {
+  if (!task.state) return null;
+  const limit = isLimitState(task);
+  if (agent && !limit) return null;
+  return {
+    limit,
+    text: taskStateLabel(task, now),
+    domainText: dom ? `${dom.jp} ${dom.en}` : null,
+    tone: limit ? LIMIT_DOMAIN.tone : dom?.tone,
+    filled: limit ? LIMIT_DOMAIN.filled : dom?.filled,
+  };
 };
 
 /**

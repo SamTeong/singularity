@@ -15,8 +15,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SKILL = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const ASSETS = path.join(SKILL, "assets");
 const REPORT = pathToFileURL(path.join(ASSETS, "example-report.html")).href;
-const checkout = path.resolve(SKILL, "../../..");
-const homeCheckout = fs.existsSync(path.join(checkout, "skill-scopes.json")) ? checkout : path.resolve(checkout, "..", "home");
+// Home checkout root: walk up for skill-scopes.json, the manifest that marks the
+// checkout. A copy living outside it gets no Home base at all — the machine-wide
+// skill-scopes root carries no bin/, so there is nothing to fall back to.
+function findHomeCheckout() {
+  let dir = SKILL;
+  for (;;) {
+    if (fs.existsSync(path.join(dir, "skill-scopes.json"))) return dir;
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+const homeCheckout = findHomeCheckout();
 
 // Resolve playwright-core without declaring it as a skill dep: walk a few known
 // module roots (PW_CORE override -> script-local -> Home's bin/pw-core ->
@@ -25,7 +36,7 @@ function loadChromium() {
   const bases = [
     process.env.PW_CORE && path.join(process.env.PW_CORE, "_"),
     path.join(SKILL, "scripts", "_"),
-    path.join(homeCheckout, "bin", "pw-core", "_"),
+    homeCheckout && path.join(homeCheckout, "bin", "pw-core", "_"),
     process.env.APPDATA && path.join(process.env.APPDATA, "npm", "node_modules", "_"),
     "/usr/local/lib/node_modules/_",
   ].filter(Boolean);

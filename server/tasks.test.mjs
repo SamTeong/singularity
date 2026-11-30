@@ -43,6 +43,10 @@ after(async () => {
 
 const { buildTaskPrompt, buildBackgroundPrompt, buildCodexTaskPrompt, buildCodexBackgroundPrompt, createTask, updateTask, concludeTask, snapshotTasks, initTasks, RATE_LIMIT_RE, classifyLimit, parseLimitResetAt, cleanupGitTask, ensureWorktree } = taskModule;
 const reg = await import('./agents.mjs');
+// Every initTasks() call registers another output/input listener pair (the
+// module has no unsubscribe), so the suite legitimately runs past Node's
+// 10-listener warning threshold.
+reg.bus.setMaxListeners(50);
 
 // Built once; each test copies it (git spawns are the cost on Windows).
 const TEMPLATE_REPO = (() => {
@@ -454,6 +458,62 @@ test('limit overlay: resume followed immediately by a fresh limit message keeps 
   const t = snapshotTasks().tasks.find((x) => x.id === 'lim-race-1');
   assert.equal(t.state, 'usage-limited', 'the fresh message outlives the resume clear');
   assert.equal(t.limitPrevState, 'working');
+});
+
+// The rolling tail absorbs chunk splits. A keystroke on a card that is not in a
+// limit overlay must not erase it, or a phrase split across two chunks
+// ("…reached your session" | " usage limit") never matches.
+test('limit overlay: input to a running card keeps a split limit phrase intact', async () => {
+  const tasksFile = join(process.env.SINGULARITY_HOME, 'state', 'tasks.json');
+  writeFileSync(tasksFile, JSON.stringify({
+    tasks: [{ id: 'lim-split-1', title: 'seed', description: 'd', column: 'inprogress', state: 'implementing', kind: 'plain', repo: '/r', sessionId: 'lim-sess-split-1' }],
+    history: [],
+  }));
+  initTasks(null);
+  reg.bus.emit('output', { id: 'lim-sess-split-1', data: 'you have reached your session' });
+  reg.bus.emit('input', { id: 'lim-sess-split-1', data: 'a' });
+  reg.bus.emit('output', { id: 'lim-sess-split-1', data: ' usage limit' });
+  const t = await waitForTask('lim-split-1', (x) => x.state === 'usage-limited');
+  assert.equal(t.state, 'usage-limited', 'the keystroke kept the rolling tail');
+  assert.equal(t.limitPrevState, 'implementing');
+});
+
+// A clear whose persist fails must not abandon the card until the hourly sweep:
+// the reset timer retries after LIMIT_RETRY_MS, like Rust's LIMIT_RETRY_DELAY.
+// A fresh module copy reads the shortened delay at load (SING_LIMIT_RETRY_MS).
+test('limit overlay: a clear that cannot persist is retried, not abandoned', async () => {
+  process.env.SING_LIMIT_RETRY_MS = '50';
+  const retryTasks = await import('./tasks.mjs?limit-retry-50');
+  delete process.env.SING_LIMIT_RETRY_MS;
+  const tasksFile = join(process.env.SINGULARITY_HOME, 'state', 'tasks.json');
+  writeFileSync(tasksFile, JSON.stringify({
+    tasks: [{ id: 'lim-retry-1', title: 'seed', description: 'd', column: 'inprogress', state: 'usage-limited', limitPrevState: 'fixing', limitResetAt: Date.now() - 1000, kind: 'plain', repo: '/r', transitions: [] }],
+    history: [],
+  }));
+  retryTasks.initTasks(null);
+  // Block the durable write after the card is loaded (a directory where the
+  // file belongs), like a full disk: the due clear cannot persist.
+  const backup = `${tasksFile}.retry-backup`;
+  renameSync(tasksFile, backup);
+  mkdirSync(tasksFile);
+  try {
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(retryTasks.snapshotTasks().tasks.find((x) => x.id === 'lim-retry-1').state, 'usage-limited', 'still limited while the write is blocked');
+    rmSync(tasksFile, { recursive: true });
+    renameSync(backup, tasksFile);
+    let t;
+    for (const end = Date.now() + 3000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      t = retryTasks.snapshotTasks().tasks.find((x) => x.id === 'lim-retry-1');
+      if (t?.state === 'fixing') break;
+    }
+    assert.equal(t?.state, 'fixing', 'the retry cleared it without waiting for the hourly sweep');
+    assert.equal('limitResetAt' in t, false);
+  } finally {
+    if (existsSync(backup)) {
+      rmSync(tasksFile, { recursive: true, force: true });
+      renameSync(backup, tasksFile);
+    }
+  }
 });
 
 // updateTask validates `state` against the per-column STATES map. Seeded

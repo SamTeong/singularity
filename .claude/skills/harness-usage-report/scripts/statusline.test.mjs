@@ -12,7 +12,7 @@ const sid = 'abcdef01-2345';
 
 function run(state) {
   const input = JSON.stringify({ session_id: sid, cost: { total_cost_usd: Math.random() + 1 } });
-  const r = spawnSync(process.execPath, [script], { input, env: { ...process.env, USAGE_REPORT_STATE: state }, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [script], { input, env: envFor(state), encoding: 'utf8' });
   assert.equal(r.status, 0);
 }
 const withState = (fn) => {
@@ -20,34 +20,53 @@ const withState = (fn) => {
   try { fn(state, join(state, 'cost-history.jsonl')); } finally { rmSync(state, { recursive: true, force: true }); }
 };
 
-test('the Home copy refreshes stale readings while the standalone copy guards idle sessions', () => withState((state) => {
-  const homeScripts = join(state, 'registry', 'skills', 'harness-usage-report', 'scripts');
-  const homeScript = join(homeScripts, 'statusline.mjs');
-  const standaloneScripts = join(state, 'standalone', '.claude', 'skills', 'harness-usage-report', 'scripts');
-  const standaloneScript = join(standaloneScripts, 'statusline.mjs');
-  mkdirSync(homeScripts, { recursive: true });
-  mkdirSync(standaloneScripts, { recursive: true });
-  copyFileSync(script, homeScript);
-  copyFileSync(script, standaloneScript);
-  writeFileSync(join(state, 'skill-scopes.json'), '{}');
+// HOME/USERPROFILE are overridable so every run keeps ~/.agents inside a temp dir.
+const envFor = (home) => ({
+  ...process.env,
+  HOME: home,
+  USERPROFILE: home,
+  USAGE_REPORT_STATE: home,
+});
 
-  const usageDir = join(state, '.agents', '.usage');
+// checkoutRoot holds skill-scopes.json (the Home layout); installRoot has no
+// manifest ancestor, so its copy resolves the machine-wide fallback.
+const withTwo = (fn) => {
+  const checkoutRoot = mkdtempSync(join(tmpdir(), 'statusline-checkout-'));
+  const installRoot = mkdtempSync(join(tmpdir(), 'statusline-install-'));
+  try { fn(checkoutRoot, installRoot); } finally {
+    rmSync(checkoutRoot, { recursive: true, force: true });
+    rmSync(installRoot, { recursive: true, force: true });
+  }
+};
+
+// Writes a copy of statusline.mjs at <root>/<segments...>/statusline.mjs and
+// returns its path.
+const installCopy = (root, ...segments) => {
+  const dir = join(root, ...segments);
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, 'statusline.mjs');
+  copyFileSync(script, dest);
+  return dest;
+};
+
+test('the checkout copy refreshes a stale reading while an installed copy guards idle sessions', () => withTwo((checkoutRoot, installRoot) => {
+  const homeScript = installCopy(checkoutRoot, 'registry', 'skills', 'harness-usage-report', 'scripts');
+  const installedScript = installCopy(installRoot, '.claude', 'skills', 'harness-usage-report', 'scripts');
+  writeFileSync(join(checkoutRoot, 'skill-scopes.json'), '{}');
+
+  const usageDir = join(checkoutRoot, '.agents', '.usage');
   mkdirSync(usageDir, { recursive: true });
   const reading = join(usageDir, 'claude.json');
   const previous = { session_id: 'other-session', sampled_at: '2000-01-01T00:00:00.000Z' };
   writeFileSync(reading, JSON.stringify(previous));
   const input = JSON.stringify({ session_id: sid, rate_limits: { five_hour: { used_percentage: 12 } } });
-  const costState = join(state, 'cost-state');
+  const costState = join(checkoutRoot, 'cost-state');
   mkdirSync(costState);
   writeFileSync(join(costState, `${sid}.json`), input);
-  const env = {
-    ...process.env,
-    [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: state,
-    USAGE_REPORT_STATE: state,
-  };
+  const env = envFor(checkoutRoot);
 
-  const standalone = spawnSync(process.execPath, [standaloneScript], { input, env, encoding: 'utf8' });
-  assert.equal(standalone.status, 0, standalone.stderr);
+  const installed = spawnSync(process.execPath, [installedScript], { input, env, encoding: 'utf8' });
+  assert.equal(installed.status, 0, installed.stderr);
   assert.deepEqual(JSON.parse(readFileSync(reading, 'utf8')), previous);
 
   const home = spawnSync(process.execPath, [homeScript], { input, env, encoding: 'utf8' });
@@ -58,6 +77,64 @@ test('the Home copy refreshes stale readings while the standalone copy guards id
   assert.ok(Date.parse(refreshed.sampled_at) > Date.parse(previous.sampled_at));
 }));
 
+test('a render inside the five-second throttle leaves the reading untouched', () => withTwo((checkoutRoot, installRoot) => {
+  const installedScript = installCopy(installRoot, '.claude', 'skills', 'harness-usage-report', 'scripts');
+  const usageDir = join(checkoutRoot, '.agents', '.usage');
+  mkdirSync(usageDir, { recursive: true });
+  const reading = join(usageDir, 'claude.json');
+  const fresh = { session_id: sid, sampled_at: new Date().toISOString(), five_hour: { used_pct: 3, resets_at: null } };
+  writeFileSync(reading, JSON.stringify(fresh));
+  const input = JSON.stringify({ session_id: sid, rate_limits: { five_hour: { used_percentage: 12 } } });
+  const env = envFor(checkoutRoot);
+
+  const throttled = spawnSync(process.execPath, [installedScript], { input, env, encoding: 'utf8' });
+  assert.equal(throttled.status, 0, throttled.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(reading, 'utf8')), fresh);
+
+  // The same render once the throttle window has passed must refresh it.
+  writeFileSync(reading, JSON.stringify({ ...fresh, sampled_at: '2000-01-01T00:00:00.000Z' }));
+  const after = spawnSync(process.execPath, [installedScript], { input, env, encoding: 'utf8' });
+  assert.equal(after.status, 0, after.stderr);
+  assert.equal(JSON.parse(readFileSync(reading, 'utf8')).five_hour.used_pct, 12);
+}));
+
+test('a reading whose reset window has passed is refreshed despite equal percentages', () => withTwo((checkoutRoot, installRoot) => {
+  const installedScript = installCopy(installRoot, '.claude', 'skills', 'harness-usage-report', 'scripts');
+  const usageDir = join(checkoutRoot, '.agents', '.usage');
+  mkdirSync(usageDir, { recursive: true });
+  const reading = join(usageDir, 'claude.json');
+  const expired = {
+    session_id: 'other-session',
+    sampled_at: '2000-01-01T00:00:00.000Z',
+    five_hour: { used_pct: 12, resets_at: '2000-01-01T00:00:00.000Z' },
+  };
+  writeFileSync(reading, JSON.stringify(expired));
+  const input = JSON.stringify({ session_id: sid, rate_limits: { five_hour: { used_percentage: 12 } } });
+  const costState = join(checkoutRoot, 'cost-state');
+  mkdirSync(costState);
+  // The session's own previous payload: identical percentages and resets_at.
+  writeFileSync(join(costState, `${sid}.json`), input);
+
+  const r = spawnSync(process.execPath, [installedScript], { input, env: envFor(checkoutRoot), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const refreshed = JSON.parse(readFileSync(reading, 'utf8'));
+  assert.equal(refreshed.session_id, sid);
+  assert.ok(Date.parse(refreshed.sampled_at) > Date.parse(expired.sampled_at));
+}));
+
+test('only added_dirs inside the skill-scopes root are displayed', () => withTwo((checkoutRoot) => {
+  const homeScript = installCopy(checkoutRoot, 'registry', 'skills', 'harness-usage-report', 'scripts');
+  writeFileSync(join(checkoutRoot, 'skill-scopes.json'), '{}');
+  const root = join(checkoutRoot, 'skill-scopes');
+  const added = [join(root, 'common'), `${root}-evil`, `${root}/../escape`, 'skill-scopes/common'];
+  const input = JSON.stringify({ session_id: sid, cwd: checkoutRoot, workspace: { added_dirs: added } });
+
+  const r = spawnSync(process.execPath, [homeScript], { input, env: envFor(checkoutRoot), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const line2 = r.stdout.trim().split('\n')[1];
+  assert.equal(line2.split(' | ').at(-1), 'common');
+  assert.ok(!line2.includes('evil') && !line2.includes('escape'), line2);
+}));
 test('over-cap history rotates to .1 and releases the lock', () => withState((state, hist) => {
   writeFileSync(hist, Buffer.alloc(CAP + 1, 'x'));
   run(state);
@@ -127,4 +204,17 @@ test('a near-cap history reserves room for the encoded row when rotation fails',
   mkdirSync(hist + '.1');
   run(state);
   assert.equal(statSync(hist).size, 2 * CAP - 1);
+}));
+
+test('a depth-1 installed copy resolves the machine-wide skill-scopes root', () => withTwo((checkoutRoot, installRoot) => {
+  // Exactly where `install --with-statusline` puts it: <home>/.claude/statusline.mjs.
+  const installed = join(installRoot, 'statusline.mjs');
+  copyFileSync(script, installed);
+  const scope = join(installRoot, '.agents', 'skill-scopes', 'common');
+  mkdirSync(scope, { recursive: true });
+  const input = JSON.stringify({ session_id: sid, cwd: checkoutRoot, workspace: { added_dirs: [scope] } });
+
+  const r = spawnSync(process.execPath, [installed], { input, env: envFor(installRoot), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim().split('\n')[1].split(' | ').at(-1), 'common');
 }));

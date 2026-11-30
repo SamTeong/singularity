@@ -296,9 +296,12 @@ struct State {
     reserving: HashMap<String, PrePublishIntent>,
     draining: bool,
     // VERIFY: registry-exiting-ring
-    /// The ring of an entry `on_exit` just removed, kept only while its
-    /// `Exited` status is delivered. Node deletes the record after the status
-    /// event, so `getBuf` still answers there (cron run tails rely on it).
+    /// The ring of an entry `on_exit` just removed, held until that exit's
+    /// synchronous delivery finishes: the `Exited` status, the resume banner
+    /// output and the list that follows all run before it is released, so a
+    /// listener reacting to them still gets `getBuf` (cron run tails rely on
+    /// it). Node keeps the record until its async exit cleanup settles
+    /// (`agents.mjs:361-368`); this covers only the synchronous delivery.
     exiting: HashMap<String, String>,
 }
 
@@ -1510,8 +1513,10 @@ impl Registry {
 
     // VERIFY: registry-input
     /// `input` (`agents.mjs:559-562`): write to the live pty; failures are
-    /// logged in Node and ignored here. Written input is announced on the bus
-    /// so the task board can clear a limit overlay.
+    /// logged in Node and ignored here. This is the user-originated keystroke
+    /// path: a written byte is announced on the bus so the task board can clear
+    /// a limit overlay. System writes must use [`Registry::write_input`] so that
+    /// overlay is not cleared by, e.g., the background wrap-up nudge.
     pub fn input(&self, id: &str, data: &str) {
         if self.write_input(id, data) {
             self.bus.emit(&BusEvent::Input {
@@ -1521,6 +1526,9 @@ impl Registry {
         }
     }
 
+    /// Every non-user write (background wrap-up, resume nudge, watchdog
+    /// keystroke): write to the live pty and report whether it was live. Not
+    /// announced on the bus, so the task board's limit overlay stays put.
     pub(crate) fn write_input(&self, id: &str, data: &str) -> bool {
         if self.is_live(id) {
             let _ = self.port.write(id, data.as_bytes());
@@ -1734,7 +1742,6 @@ impl Registry {
         for event in &events {
             self.bus.emit(event);
         }
-        self.state.lock().unwrap().exiting.remove(id);
         match action {
             ExitAction::Drained => {}
             ExitAction::Removed => {
@@ -1761,6 +1768,7 @@ impl Registry {
                 let _ = self.create(input);
             }
         }
+        self.state.lock().unwrap().exiting.remove(id);
     }
 
     /// `rememberCodexThread` (`agents.mjs:184-191`): pin the first discovered
@@ -3739,6 +3747,37 @@ mod tests {
         );
         assert!(!registry.snapshot().iter().any(|agent| agent.id == id));
         assert_eq!(lists.lock().unwrap().last().map(Vec::len), Some(0));
+    }
+
+    // The exiting ring is held through the exit's whole synchronous delivery,
+    // so a listener reacting to the resume banner still reads the scrollback.
+    #[test]
+    fn the_exiting_ring_answers_get_buf_during_the_resume_banner() {
+        let fixture = Fixture::new();
+        let port = FakePort::new();
+        let registry = fixture.registry(port);
+        registry
+            .create(create_input(&fixture, "tail", "claude"))
+            .unwrap();
+        output(&registry, "tail", 1, b"scrollback");
+        let seen: Recorder<(String, String)> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let weak = Arc::downgrade(&registry);
+        registry.bus().subscribe(Arc::new(move |event| {
+            if let BusEvent::Output { id, data } = event {
+                if data.contains("resume:") {
+                    let registry = weak.upgrade().expect("registry outlives the exit");
+                    sink.lock().unwrap().push((id.clone(), registry.get_buf(id)));
+                }
+            }
+        }));
+
+        exit(&registry, "tail", 1, Some(0));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("tail".to_owned(), "scrollback".to_owned())]
+        );
+        assert_eq!(registry.get_buf("tail"), "", "released once the exit returns");
     }
 
     #[test]

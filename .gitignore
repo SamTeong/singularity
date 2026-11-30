@@ -22,7 +22,7 @@ test-results/
 /sysstats-target/
 
 .DS_Store
-references/
+/references/
 .gstack/
 .local/
 rust/backend/target/
