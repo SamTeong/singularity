@@ -7,7 +7,6 @@
 // containing node_modules/playwright-core>). Browser is auto-discovered: playwright's
 // own build -> newest ms-playwright build -> system Edge/Chrome. Override with CHROMIUM_EXE.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,16 +14,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SKILL = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const ASSETS = path.join(SKILL, "assets");
 const REPORT = pathToFileURL(path.join(ASSETS, "example-report.html")).href;
-const HOME = os.homedir();
+const checkout = path.resolve(SKILL, "../../..");
+const homeCheckout = fs.existsSync(path.join(checkout, "skill-scopes.json")) ? checkout : path.resolve(checkout, "..", "home");
 
 // Resolve playwright-core without declaring it as a skill dep: walk a few known
-// module roots (PW_CORE override -> script-local -> ~/.agents/bin/pw-core ->
+// module roots (PW_CORE override -> script-local -> Home's bin/pw-core ->
 // global npm). ESM ignores NODE_PATH, so resolve explicitly via createRequire.
 function loadChromium() {
   const bases = [
     process.env.PW_CORE && path.join(process.env.PW_CORE, "_"),
     path.join(SKILL, "scripts", "_"),
-    path.join(HOME, ".agents", "bin", "pw-core", "_"),
+    path.join(homeCheckout, "bin", "pw-core", "_"),
     process.env.APPDATA && path.join(process.env.APPDATA, "npm", "node_modules", "_"),
     "/usr/local/lib/node_modules/_",
   ].filter(Boolean);

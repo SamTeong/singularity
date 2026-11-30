@@ -9,7 +9,7 @@ The GPT-5.6 Sol entries use promotional rates. OpenAI lists November 30,
 the catalog and estimators for requests after the promotion.
 [GPT-5.6 Sol pricing](https://developers.openai.com/api/docs/models/gpt-5.6-sol)
 Haiku 3.5's historical rates are retained from the archived pricing record in
-`~/wiki/agentic-coding/building/model-pricing.md`; the old documentation URL now
+`C:/git/home/wiki/agentic-coding/building/model-pricing.md`; the old documentation URL now
 redirects to the current page.
 
 The live table is `<USAGE_REPORT_STATE>/pricing.json`, normally
