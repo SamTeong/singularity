@@ -7,6 +7,7 @@
 // containing node_modules/playwright-core>). Browser is auto-discovered: playwright's
 // own build -> newest ms-playwright build -> system Edge/Chrome. Override with CHROMIUM_EXE.
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -43,11 +44,12 @@ function loadChromium() {
 
 // Newest ms-playwright chromium build for the current OS (fallback browser).
 function findMsPlaywrightChromium() {
+  const userHome = homedir();
   const roots = [
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "ms-playwright"),
-    path.join(HOME, "AppData", "Local", "ms-playwright"),
-    path.join(HOME, "Library", "Caches", "ms-playwright"),
-    path.join(HOME, ".cache", "ms-playwright"),
+    path.join(userHome, "AppData", "Local", "ms-playwright"),
+    path.join(userHome, "Library", "Caches", "ms-playwright"),
+    path.join(userHome, ".cache", "ms-playwright"),
   ].filter(Boolean);
   const rel =
     { win32: "chrome-win64/chrome.exe", darwin: "chrome-mac/Chromium.app/Contents/MacOS/Chromium" }[
